@@ -34,11 +34,16 @@ aparelhos funcionar), injetando de=<usuário autenticado>. Se "para"
 não tiver nenhuma outra conexão, quem enviou recebe
 "chamada_indisponivel". Nada da sinalização é gravado no banco.
 
-Status possíveis: online, ocupado, ausente, offline.
-Ao conectar no WebSocket o usuário fica "online"; ao desconectar
-(sem nenhuma outra conexão aberta), fica "offline".
+Status possíveis: online, ocupado, ausente, offline, invisivel.
+Ao conectar no WebSocket o usuário fica "online" (se estava offline;
+ocupado/ausente/invisivel sao mantidos ate o cliente reafirmar).
+Ao desconectar a ultima conexao, espera uma folga
+(MSN_FOLGA_OFFLINE_SEGUNDOS, padrao 60s) antes de marcar "offline":
+minimizar o app, trocar de rede ou reconectar nao pisca o status.
+Status "offline" enviado de proposito vale na hora.
 """
 
+import asyncio
 import hashlib
 import hmac
 import os
@@ -320,6 +325,13 @@ class Perfil(BaseModel):
 # usuario -> conjunto de WebSockets abertos (pode abrir no PC e no celular)
 conexoes: dict[str, set[WebSocket]] = {}
 
+# Folga antes de marcar offline quando a ultima conexao cai.
+FOLGA_OFFLINE_SEGUNDOS = float(
+    os.environ.get("MSN_FOLGA_OFFLINE_SEGUNDOS", "60")
+)
+# usuario -> tarefa aguardando a folga (cancelada se reconectar)
+_tarefas_offline: dict[str, asyncio.Task] = {}
+
 
 async def enviar_para(
     usuario: str, pacote: dict, excluir: WebSocket | None = None
@@ -368,6 +380,44 @@ def definir_status(usuario: str, status: str) -> None:
         db.execute(
             "UPDATE usuarios SET status = ? WHERE usuario = ?", (status, usuario)
         )
+
+
+def status_atual(usuario: str) -> str:
+    with conectar() as db:
+        linha = db.execute(
+            "SELECT status FROM usuarios WHERE usuario = ?", (usuario,)
+        ).fetchone()
+    return linha["status"] if linha else "offline"
+
+
+async def _offline_depois_da_folga(usuario: str) -> None:
+    try:
+        await asyncio.sleep(FOLGA_OFFLINE_SEGUNDOS)
+    except asyncio.CancelledError:
+        return
+    _tarefas_offline.pop(usuario, None)
+    if conexoes.get(usuario):
+        return  # reconectou nesse meio tempo
+    if status_atual(usuario) != "offline":
+        definir_status(usuario, "offline")
+        await avisar_status(usuario)
+
+
+def agendar_offline(usuario: str) -> None:
+    cancelar_offline(usuario)
+    if FOLGA_OFFLINE_SEGUNDOS <= 0:
+        definir_status(usuario, "offline")
+        asyncio.get_running_loop().create_task(avisar_status(usuario))
+        return
+    _tarefas_offline[usuario] = asyncio.get_running_loop().create_task(
+        _offline_depois_da_folga(usuario)
+    )
+
+
+def cancelar_offline(usuario: str) -> None:
+    tarefa = _tarefas_offline.pop(usuario, None)
+    if tarefa is not None:
+        tarefa.cancel()
 
 
 # ---------------------------------------------------------------- página da chamada
@@ -977,8 +1027,10 @@ async def websocket(websocket: WebSocket):
         return
 
     await websocket.accept()
+    cancelar_offline(usuario)
     conexoes.setdefault(usuario, set()).add(websocket)
-    definir_status(usuario, "online")
+    if status_atual(usuario) == "offline":
+        definir_status(usuario, "online")
     await avisar_status(usuario)
 
     try:
@@ -988,7 +1040,11 @@ async def websocket(websocket: WebSocket):
                 continue
             tipo = pacote.get("tipo")
 
-            if tipo == "mensagem":
+            if tipo == "ping":
+                # Heartbeat do servico de presenca (celular minimizado).
+                await websocket.send_json({"tipo": "pong"})
+
+            elif tipo == "mensagem":
                 para = normalizar_usuario(str(pacote.get("para") or ""))
                 texto = str(pacote.get("texto") or "")
                 if not para or not texto:
@@ -1050,8 +1106,10 @@ async def websocket(websocket: WebSocket):
         conexoes.get(usuario, set()).discard(websocket)
         if not conexoes.get(usuario):
             conexoes.pop(usuario, None)
-            definir_status(usuario, "offline")
-            await avisar_status(usuario)
+            # Folga: reconectar (rede trocou, app voltou) nao pisca
+            # offline. Offline de proposito ja esta gravado.
+            if status_atual(usuario) != "offline":
+                agendar_offline(usuario)
 
 
 if __name__ == "__main__":

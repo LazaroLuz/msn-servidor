@@ -15,6 +15,7 @@ import tempfile
 _fd, _banco_temp = tempfile.mkstemp(prefix="msn-teste-", suffix=".db")
 os.close(_fd)
 os.environ["MSN_DB"] = _banco_temp
+os.environ["MSN_FOLGA_OFFLINE_SEGUNDOS"] = "1"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -127,10 +128,19 @@ def main() -> None:
                 assert aviso["status"] == "ocupado" and aviso["frase"] == "oi sumido", aviso
                 print("OK WS troca de status:", aviso)
 
-            # luana desconectou -> volta a ficar offline nos contatos do lazaro
+            # luana desconectou -> folga de presenca: ainda nao offline
+            contatos = cliente.get("/contatos", headers=cab_lazaro).json()
+            assert contatos[0]["status"] == "ocupado", contatos
+            print("OK folga de presenca (desconectou e nao piscou offline)")
+            # ping do servico de presenca -> pong
+            ws_lazaro.send_json({"tipo": "ping"})
+            assert ws_lazaro.receive_json() == {"tipo": "pong"}
+            print("OK ping/pong da presenca")
+            import time as _time
+            _time.sleep(1.4)
             contatos = cliente.get("/contatos", headers=cab_lazaro).json()
             assert contatos[0]["status"] == "offline", contatos
-            print("OK offline ao desconectar")
+            print("OK offline depois da folga")
 
         # --- histórico --------------------------------------------------------
         r = cliente.get("/mensagens/luana", headers=cab_lazaro)
