@@ -10,13 +10,29 @@ API:
     GET  /contatos  (Authorization: Bearer <token>)   -> [{usuario, nome, status, frase, foto_base64}]
     POST /perfil    (Bearer) {nome, frase, status, foto_base64}
     GET  /mensagens/{usuario} (Bearer)                -> [{de, para, texto, quando}]
+    GET  /chamada   página da chamada de vídeo (WebRTC). Os dados da
+                    chamada vão no fragmento da URL (#token=...&para=...
+                    &nome=...&papel=chamando|recebendo&chamada_id=...),
+                    que o navegador não envia ao servidor HTTP.
     WS   /ws?token=<token>
          cliente  -> {tipo: "mensagem", para, texto}
                      {tipo: "atencao", para}
                      {tipo: "status", status}
+                     {tipo: "chamada_convite"|"chamada_aceita"|
+                            "chamada_recusada"|"chamada_oferta"|
+                            "chamada_resposta"|"chamada_ice"|
+                            "chamada_encerrada", para, chamada_id, dados?}
          servidor -> {tipo: "mensagem", de, texto, quando}
                      {tipo: "atencao", de}
                      {tipo: "status", usuario, status, frase}
+                     {tipo: "chamada_*", de, para, chamada_id, dados?}
+                     {tipo: "chamada_indisponivel", para, chamada_id}
+
+Sinalização de chamada: o servidor só relaya o pacote para as conexões
+de "para" (menos a conexão de origem, para a mesma conta em dois
+aparelhos funcionar), injetando de=<usuário autenticado>. Se "para"
+não tiver nenhuma outra conexão, quem enviou recebe
+"chamada_indisponivel". Nada da sinalização é gravado no banco.
 
 Status possíveis: online, ocupado, ausente, offline.
 Ao conectar no WebSocket o usuário fica "online"; ao desconectar
@@ -34,9 +50,24 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 STATUS_VALIDOS = {"online", "ocupado", "ausente", "offline", "invisivel"}
+
+# Tipos de sinalização da chamada de vídeo relayados pelo WebSocket.
+# "chamada_indisponivel" é só servidor -> cliente, nunca relayado.
+TIPOS_CHAMADA = frozenset(
+    {
+        "chamada_convite",
+        "chamada_aceita",
+        "chamada_recusada",
+        "chamada_oferta",
+        "chamada_resposta",
+        "chamada_ice",
+        "chamada_encerrada",
+    }
+)
 
 app = FastAPI(title="MSN Recriado - servidor")
 
@@ -290,12 +321,25 @@ class Perfil(BaseModel):
 conexoes: dict[str, set[WebSocket]] = {}
 
 
-async def enviar_para(usuario: str, pacote: dict) -> None:
+async def enviar_para(
+    usuario: str, pacote: dict, excluir: WebSocket | None = None
+) -> int:
+    """Envia para todas as conexões do usuário; devolve quantas receberam.
+
+    `excluir` pula uma conexão específica (a de origem, na sinalização
+    de chamada: a mesma conta pode estar aberta em dois aparelhos e o
+    pacote não pode voltar para quem enviou).
+    """
+    entregues = 0
     for ws in list(conexoes.get(usuario, ())):
+        if ws is excluir:
+            continue
         try:
             await ws.send_json(pacote)
+            entregues += 1
         except Exception:
             conexoes.get(usuario, set()).discard(ws)
+    return entregues
 
 
 async def avisar_status(usuario: str) -> None:
@@ -324,6 +368,500 @@ def definir_status(usuario: str, status: str) -> None:
         db.execute(
             "UPDATE usuarios SET status = ? WHERE usuario = ?", (status, usuario)
         )
+
+
+# ---------------------------------------------------------------- página da chamada
+# Página única (HTML/CSS/JS) servida em GET /chamada. Token, contato,
+# nome, papel e chamada_id vêm do fragmento (#...) da URL: o fragmento
+# não é enviado ao servidor HTTP, e o JS o apaga da barra de endereço
+# logo depois de ler. O nome do contato só entra na tela via
+# textContent (nunca innerHTML), então nome com <script> vira texto.
+
+PAGINA_CHAMADA_HTML = """<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Chamada de vídeo — MSN Recriado</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; overflow: hidden; color: #fff;
+    font-family: "Segoe UI", Tahoma, Verdana, Arial, sans-serif;
+    background: #041c40;
+  }
+  #palco {
+    position: relative; height: 100dvh;
+    background:
+      radial-gradient(ellipse at 50% 30%, rgba(94, 178, 236, .45), rgba(94, 178, 236, 0) 60%),
+      linear-gradient(160deg, #0b5fa5 0%, #062a5e 60%, #041c40 100%);
+  }
+  #videoRemoto {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: cover; background: #041c40;
+  }
+  #espera {
+    position: absolute; inset: 0; pointer-events: none;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 14px; text-align: center; padding: 96px 20px 120px;
+  }
+  #espera.oculto { display: none; }
+  #avatar {
+    width: 110px; height: 110px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 52px; font-weight: 600;
+    background: linear-gradient(145deg, #7ec8f7, #1668b4);
+    border: 3px solid rgba(255, 255, 255, .75);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .35);
+  }
+  #nomeEspera {
+    font-size: 28px; font-weight: 600; overflow-wrap: anywhere;
+    text-shadow: 0 2px 8px rgba(0, 0, 0, .5);
+  }
+  header {
+    position: absolute; top: 0; left: 0; right: 0;
+    display: flex; align-items: center; gap: 12px; padding: 12px 18px;
+    background: linear-gradient(180deg, #2f8fd6, #0b5fa5);
+    box-shadow: 0 2px 12px rgba(0, 0, 0, .35);
+  }
+  header .logo { width: 36px; height: 36px; flex: none; }
+  header h1 { font-size: 20px; margin: 0; overflow-wrap: anywhere; }
+  header p { font-size: 14px; margin: 2px 0 0; opacity: .94; }
+  #videoLocal {
+    position: absolute; right: 16px; bottom: 98px;
+    width: min(28vw, 220px); aspect-ratio: 4 / 3; object-fit: cover;
+    border-radius: 14px; border: 2px solid rgba(255, 255, 255, .85);
+    background: #0a3d73; transform: scaleX(-1);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+  }
+  #controles {
+    position: absolute; left: 0; right: 0; bottom: 0;
+    display: flex; flex-wrap: wrap; gap: 10px; justify-content: center;
+    padding: 18px 14px calc(18px + env(safe-area-inset-bottom));
+    background: linear-gradient(0deg, rgba(4, 28, 64, .92), rgba(4, 28, 64, 0));
+  }
+  button {
+    font: inherit; font-weight: 600; cursor: pointer;
+    color: #073763; background: linear-gradient(180deg, #ffffff, #cfeaff);
+    border: 1px solid #8fc7ef; border-radius: 999px; padding: 11px 18px;
+  }
+  button:hover:not(:disabled) { filter: brightness(1.06); }
+  button:disabled { opacity: .45; cursor: default; }
+  button[aria-pressed="true"] {
+    background: linear-gradient(180deg, #ffe9a8, #ffc94d); color: #5c4300;
+    border-color: #e0aa2e;
+  }
+  button.encerrar {
+    background: linear-gradient(180deg, #ff7a6b, #d92c1e);
+    border-color: #ffb3a8; color: #fff;
+  }
+  @media (max-width: 600px) {
+    #avatar { width: 88px; height: 88px; font-size: 42px; }
+    #nomeEspera { font-size: 22px; }
+    #videoLocal { width: 34vw; bottom: 116px; }
+    button { padding: 10px 14px; }
+  }
+</style>
+</head>
+<body>
+<main id="palco">
+  <video id="videoRemoto" autoplay playsinline></video>
+
+  <div id="espera">
+    <div id="avatar" aria-hidden="true">?</div>
+    <div id="nomeEspera"></div>
+  </div>
+
+  <header>
+    <svg class="logo" viewBox="0 0 48 48" aria-hidden="true">
+      <ellipse cx="15" cy="17" rx="11" ry="8" fill="#bfe6ff" transform="rotate(-30 15 17)"/>
+      <ellipse cx="33" cy="17" rx="11" ry="8" fill="#ffffff" transform="rotate(30 33 17)"/>
+      <ellipse cx="16" cy="33" rx="9" ry="7" fill="#5db2ec" transform="rotate(25 16 33)"/>
+      <ellipse cx="32" cy="33" rx="9" ry="7" fill="#8fd0f7" transform="rotate(-25 32 33)"/>
+      <rect x="22.5" y="12" width="3" height="26" rx="1.5" fill="#073763"/>
+    </svg>
+    <div>
+      <h1 id="nome">Chamada de vídeo</h1>
+      <p id="status" aria-live="polite">Preparando…</p>
+    </div>
+  </header>
+
+  <video id="videoLocal" autoplay playsinline muted></video>
+
+  <nav id="controles">
+    <button type="button" id="btnMic" disabled aria-pressed="false">Mutar microfone</button>
+    <button type="button" id="btnCamera" disabled aria-pressed="false">Desligar câmera</button>
+    <button type="button" id="btnEncerrar" class="encerrar" disabled>Encerrar</button>
+  </nav>
+</main>
+<noscript><p style="padding:20px">Esta página precisa de JavaScript para a chamada de vídeo.</p></noscript>
+
+<script>
+'use strict';
+
+// ---- parâmetros do fragmento (#token=...&para=...&nome=...&papel=...&chamada_id=...)
+var params = new URLSearchParams(location.hash.replace(/^#/, ''));
+var token = params.get('token') || '';
+var para = (params.get('para') || '').trim().toLowerCase();
+var nome = (params.get('nome') || '').trim() || para || 'Contato';
+var papel = params.get('papel') || '';
+var chamadaId = (params.get('chamada_id') || '').trim();
+
+// Tira o fragmento (com o token) da barra de endereço/histórico.
+try { history.replaceState(null, '', location.pathname); } catch (e) { /* sem problema */ }
+
+function $(id) { return document.getElementById(id); }
+
+// Nome sempre via textContent: nome com HTML/script aparece como texto.
+document.title = 'Chamada com ' + nome + ' — MSN Recriado';
+$('nome').textContent = nome;
+$('nomeEspera').textContent = nome;
+$('avatar').textContent = (nome.charAt(0) || '?').toUpperCase();
+
+var ws = null;
+var pc = null;
+var fluxoLocal = null;
+var finalizado = false;
+var midiaPronta = false;
+var wsPronto = false;
+var inicioEnviado = false;   // convite (chamando) ou aceita (recebendo) já enviado
+var ofertaEnviada = false;
+var respostaEnviada = false;
+var remotoConectado = false;
+var erroFatal = null;        // erro de mídia aguardando o WS para avisar o outro lado
+var temporizador = null;
+var candidatosPendentes = [];
+
+function definirStatus(texto) { $('status').textContent = texto; }
+
+function enviar(tipo, dados) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  var pacote = { tipo: tipo, para: para, chamada_id: chamadaId };
+  if (dados !== undefined) pacote.dados = dados;
+  ws.send(JSON.stringify(pacote));
+  return true;
+}
+
+function fecharMidia() {
+  if (fluxoLocal) {
+    fluxoLocal.getTracks().forEach(function (trilha) { trilha.stop(); });
+    fluxoLocal = null;
+  }
+  $('videoLocal').srcObject = null;
+  $('videoRemoto').srcObject = null;
+}
+
+// Encerra tudo por aqui: mostra o aviso, fecha mídia/peer e (se pedido)
+// avisa o outro lado antes de fechar o WebSocket.
+function finalizar(mensagem, opcoes) {
+  if (finalizado) return;
+  finalizado = true;
+  opcoes = opcoes || {};
+  if (temporizador) { clearTimeout(temporizador); temporizador = null; }
+  definirStatus(mensagem);
+  $('espera').classList.remove('oculto');
+  $('btnMic').disabled = true;
+  $('btnCamera').disabled = true;
+  $('btnEncerrar').disabled = true;
+  fecharMidia();
+  if (pc) { try { pc.close(); } catch (e) { /* já fechado */ } pc = null; }
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    var avisou = opcoes.avisar ? enviar(opcoes.avisar, opcoes.dadosAviso) : false;
+    var socket = ws;
+    // Dá um instante para o aviso sair antes de fechar o socket.
+    setTimeout(function () { try { socket.close(); } catch (e) { /* já fechado */ } },
+               avisou ? 300 : 0);
+  }
+}
+
+// 45s sem conectar (convite sem resposta ou negociação travada) encerra.
+function armarTimeout(mensagem) {
+  if (temporizador) clearTimeout(temporizador);
+  temporizador = setTimeout(function () {
+    if (!remotoConectado) finalizar(mensagem, { avisar: 'chamada_encerrada' });
+  }, 45000);
+}
+
+function gerarChamadaId() {
+  if (window.crypto && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'chamada-' + Date.now().toString(36) + '-' +
+         Math.random().toString(36).slice(2, 12);
+}
+
+// Convite/aceita só saem com mídia E WebSocket prontos.
+function tentarInicio() {
+  if (finalizado || inicioEnviado) return;
+  if (erroFatal) {
+    if (wsPronto) {
+      finalizar(erroFatal, papel === 'recebendo'
+        ? { avisar: 'chamada_recusada', dadosAviso: { motivo: 'sem_midia' } }
+        : {});
+    }
+    return;
+  }
+  if (!midiaPronta || !wsPronto) return;
+  inicioEnviado = true;
+  if (papel === 'chamando') {
+    enviar('chamada_convite');
+    definirStatus('Chamando ' + nome + '… aguardando aceitar.');
+    armarTimeout(nome + ' não respondeu à chamada.');
+  } else {
+    enviar('chamada_aceita');
+    definirStatus('Conectando com ' + nome + '…');
+    armarTimeout('A chamada não completou. Tente de novo.');
+  }
+}
+
+function erroMidia(mensagem) {
+  erroFatal = mensagem;
+  definirStatus(mensagem);
+  if (papel === 'recebendo' && !finalizado) {
+    if (wsPronto) {
+      finalizar(mensagem, { avisar: 'chamada_recusada', dadosAviso: { motivo: 'sem_midia' } });
+    } else {
+      // Espera o WS abrir para recusar; se não abrir, encerra assim mesmo.
+      setTimeout(function () { finalizar(mensagem); }, 5000);
+    }
+  } else {
+    finalizar(mensagem);
+  }
+}
+
+function criarPeer() {
+  pc = new RTCPeerConnection({
+    iceServers: [{
+      urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302']
+    }]
+  });
+  pc.ontrack = function (evento) {
+    var video = $('videoRemoto');
+    if (evento.streams && evento.streams[0]) {
+      video.srcObject = evento.streams[0];
+    } else {
+      if (!video.srcObject) video.srcObject = new MediaStream();
+      video.srcObject.addTrack(evento.track);
+    }
+    $('espera').classList.add('oculto');
+  };
+  pc.onicecandidate = function (evento) {
+    // Trickle ICE: cada candidato vai assim que aparece (null = fim).
+    enviar('chamada_ice', evento.candidate ? evento.candidate.toJSON() : null);
+  };
+  pc.onconnectionstatechange = function () {
+    if (!pc || finalizado) return;
+    if (pc.connectionState === 'connected') {
+      remotoConectado = true;
+      if (temporizador) { clearTimeout(temporizador); temporizador = null; }
+      definirStatus('Em chamada com ' + nome + '.');
+    } else if (pc.connectionState === 'disconnected') {
+      definirStatus('Conexão instável… tentando manter a chamada.');
+    } else if (pc.connectionState === 'failed') {
+      finalizar('A conexão de vídeo falhou. Verifique a internet dos dois lados e tente de novo.',
+                { avisar: 'chamada_encerrada' });
+    }
+  };
+}
+
+function aplicarCandidatosPendentes() {
+  var fila = candidatosPendentes;
+  candidatosPendentes = [];
+  return fila.reduce(function (promessa, candidato) {
+    return promessa.then(function () {
+      return pc.addIceCandidate(candidato).catch(function () { /* candidato velho */ });
+    });
+  }, Promise.resolve());
+}
+
+function adicionarIce(dados) {
+  if (!pc || finalizado) return;
+  var candidato = dados ? new RTCIceCandidate(dados) : null;
+  if (!pc.remoteDescription) {
+    candidatosPendentes.push(candidato);
+    return;
+  }
+  pc.addIceCandidate(candidato).catch(function () { /* candidato velho */ });
+}
+
+function tratarMensagem(evento) {
+  var pacote;
+  try { pacote = JSON.parse(evento.data); } catch (e) { return; }
+  if (!pacote || pacote.chamada_id !== chamadaId) return;
+  if (typeof pacote.de !== 'string' || pacote.de.toLowerCase() !== para) return;
+  if (finalizado) return;
+
+  if (pacote.tipo === 'chamada_aceita') {
+    // Quem chama só cria a oferta depois que o outro lado aceita.
+    if (papel !== 'chamando' || ofertaEnviada || !pc) return;
+    ofertaEnviada = true;
+    definirStatus('Conectando com ' + nome + '…');
+    armarTimeout('A chamada não completou. Tente de novo.');
+    pc.createOffer()
+      .then(function (oferta) { return pc.setLocalDescription(oferta); })
+      .then(function () { enviar('chamada_oferta', pc.localDescription.toJSON()); })
+      .catch(function () {
+        finalizar('Não consegui iniciar o vídeo da chamada.', { avisar: 'chamada_encerrada' });
+      });
+  } else if (pacote.tipo === 'chamada_oferta') {
+    if (papel !== 'recebendo' || respostaEnviada || !pc) return;
+    if (!pacote.dados || pacote.dados.type !== 'offer') return;
+    respostaEnviada = true;
+    pc.setRemoteDescription(pacote.dados)
+      .then(aplicarCandidatosPendentes)
+      .then(function () { return pc.createAnswer(); })
+      .then(function (resposta) { return pc.setLocalDescription(resposta); })
+      .then(function () { enviar('chamada_resposta', pc.localDescription.toJSON()); })
+      .catch(function () {
+        finalizar('Não consegui iniciar o vídeo da chamada.', { avisar: 'chamada_encerrada' });
+      });
+  } else if (pacote.tipo === 'chamada_resposta') {
+    if (papel !== 'chamando' || !pc || pc.remoteDescription) return;
+    if (!pacote.dados || pacote.dados.type !== 'answer') return;
+    pc.setRemoteDescription(pacote.dados)
+      .then(aplicarCandidatosPendentes)
+      .catch(function () {
+        finalizar('Não consegui iniciar o vídeo da chamada.', { avisar: 'chamada_encerrada' });
+      });
+  } else if (pacote.tipo === 'chamada_ice') {
+    if ('dados' in pacote) adicionarIce(pacote.dados);
+  } else if (pacote.tipo === 'chamada_recusada') {
+    finalizar(nome + ' recusou a chamada.');
+  } else if (pacote.tipo === 'chamada_indisponivel') {
+    finalizar(nome + ' está indisponível no momento.');
+  } else if (pacote.tipo === 'chamada_encerrada') {
+    finalizar(nome + ' encerrou a chamada.');
+  }
+  // chamada_convite e tipos desconhecidos: a página ignora
+  // (o convite é para o app principal tocar/avisar).
+}
+
+function conectarWs() {
+  var protocolo = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(protocolo + '//' + location.host +
+                     '/ws?token=' + encodeURIComponent(token));
+  ws.onopen = function () {
+    if (finalizado) { try { ws.close(); } catch (e) { /* já fechado */ } return; }
+    wsPronto = true;
+    tentarInicio();
+  };
+  ws.onmessage = tratarMensagem;
+  ws.onclose = function () {
+    var estavaPronto = wsPronto;
+    wsPronto = false;
+    if (finalizado) return;
+    if (remotoConectado) {
+      // A mídia é direta entre os aparelhos: sem sinalização a chamada
+      // continua, só o aviso de encerrar pode não chegar ao outro lado.
+      definirStatus('Em chamada com ' + nome + ' (a sinalização caiu).');
+      return;
+    }
+    if (erroFatal) { finalizar(erroFatal); return; }
+    finalizar(estavaPronto
+      ? 'A conexão com o servidor caiu. A chamada foi encerrada.'
+      : 'Não consegui conectar ao servidor da chamada.');
+  };
+}
+
+function atualizarBotoesMidia() {
+  var mic = fluxoLocal && fluxoLocal.getAudioTracks()[0];
+  var camera = fluxoLocal && fluxoLocal.getVideoTracks()[0];
+  $('btnMic').disabled = !mic;
+  $('btnCamera').disabled = !camera;
+  if (mic) {
+    $('btnMic').textContent = mic.enabled ? 'Mutar microfone' : 'Ativar microfone';
+    $('btnMic').setAttribute('aria-pressed', String(!mic.enabled));
+  }
+  if (camera) {
+    $('btnCamera').textContent = camera.enabled ? 'Desligar câmera' : 'Ligar câmera';
+    $('btnCamera').setAttribute('aria-pressed', String(!camera.enabled));
+  }
+}
+
+$('btnMic').addEventListener('click', function () {
+  var mic = fluxoLocal && fluxoLocal.getAudioTracks()[0];
+  if (!mic) return;
+  mic.enabled = !mic.enabled;
+  atualizarBotoesMidia();
+});
+$('btnCamera').addEventListener('click', function () {
+  var camera = fluxoLocal && fluxoLocal.getVideoTracks()[0];
+  if (!camera) return;
+  camera.enabled = !camera.enabled;
+  atualizarBotoesMidia();
+});
+$('btnEncerrar').addEventListener('click', function () {
+  finalizar('Você encerrou a chamada.', { avisar: 'chamada_encerrada' });
+});
+window.addEventListener('pagehide', function () {
+  if (!finalizado) enviar('chamada_encerrada');
+  fecharMidia();
+});
+
+function iniciar() {
+  var papelValido = papel === 'chamando' || papel === 'recebendo';
+  if (!token || !para || !papelValido || (papel === 'recebendo' && !chamadaId)) {
+    definirStatus('Link de chamada incompleto. Abra a chamada pelo MSN Recriado.');
+    return;
+  }
+  if (papel === 'chamando' && !chamadaId) chamadaId = gerarChamadaId();
+  definirStatus(papel === 'chamando'
+    ? 'Preparando câmera e microfone…'
+    : 'Preparando câmera e microfone para atender…');
+  $('btnEncerrar').disabled = false;
+
+  criarPeer();
+  conectarWs();
+
+  var midia = navigator.mediaDevices;
+  if (!midia || !midia.getUserMedia) {
+    erroMidia('Este navegador não liberou câmera e microfone aqui. ' +
+              'A página da chamada precisa estar em HTTPS (ou localhost).');
+    return;
+  }
+  midia.getUserMedia({ video: true, audio: true }).then(function (fluxo) {
+    if (finalizado) {
+      fluxo.getTracks().forEach(function (trilha) { trilha.stop(); });
+      return;
+    }
+    fluxoLocal = fluxo;
+    $('videoLocal').srcObject = fluxo;
+    fluxo.getTracks().forEach(function (trilha) { pc.addTrack(trilha, fluxo); });
+    midiaPronta = true;
+    atualizarBotoesMidia();
+    tentarInicio();
+  }).catch(function (erro) {
+    erroMidia(erro && erro.name === 'NotAllowedError'
+      ? 'Permissão de câmera e microfone negada. Libere o acesso e tente de novo.'
+      : 'Não consegui acessar a câmera e o microfone deste aparelho.');
+  });
+}
+
+iniciar();
+</script>
+</body>
+</html>
+"""
+
+
+@app.get("/chamada")
+def pagina_chamada():
+    """Página da chamada de vídeo; token etc. vão no fragmento da URL."""
+    return HTMLResponse(
+        content=PAGINA_CHAMADA_HTML,
+        headers={
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": (
+                "default-src 'none'; script-src 'unsafe-inline'; "
+                "style-src 'unsafe-inline'; connect-src ws: wss:; "
+                "media-src blob:; img-src data:; base-uri 'none'; "
+                "form-action 'none'"
+            ),
+        },
+    )
 
 
 # ---------------------------------------------------------------- rotas HTTP
@@ -446,6 +984,8 @@ async def websocket(websocket: WebSocket):
     try:
         while True:
             pacote = await websocket.receive_json()
+            if not isinstance(pacote, dict):
+                continue
             tipo = pacote.get("tipo")
 
             if tipo == "mensagem":
@@ -474,6 +1014,35 @@ async def websocket(websocket: WebSocket):
                 if status in STATUS_VALIDOS:
                     definir_status(usuario, status)
                     await avisar_status(usuario)
+
+            elif tipo in TIPOS_CHAMADA:
+                # Sinalização WebRTC: só relaya, sem gravar no banco.
+                # Exclui a conexão de origem para a mesma conta aberta
+                # em dois aparelhos não receber o próprio pacote.
+                para = normalizar_usuario(str(pacote.get("para") or ""))
+                chamada_id = str(pacote.get("chamada_id") or "").strip()
+                if not para or not chamada_id or len(chamada_id) > 200:
+                    continue
+                saida = {
+                    "tipo": tipo,
+                    "de": usuario,
+                    "para": para,
+                    "chamada_id": chamada_id,
+                }
+                if "dados" in pacote:
+                    saida["dados"] = pacote["dados"]
+                entregues = await enviar_para(para, saida, excluir=websocket)
+                if not entregues:
+                    try:
+                        await websocket.send_json(
+                            {
+                                "tipo": "chamada_indisponivel",
+                                "para": para,
+                                "chamada_id": chamada_id,
+                            }
+                        )
+                    except Exception:
+                        pass
             # tipos desconhecidos são ignorados
     except WebSocketDisconnect:
         pass

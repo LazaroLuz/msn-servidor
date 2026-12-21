@@ -145,6 +145,210 @@ def main() -> None:
         assert cliente.get("/mensagens/lazaro", headers=cab_luana).json() == historico
         print("OK /mensagens/luana (histórico dos dois lados):", historico)
 
+        # --- página da chamada ----------------------------------------------
+        r = cliente.get("/chamada")
+        assert r.status_code == 200, r.text
+        assert r.headers["content-type"].startswith("text/html"), r.headers
+        assert r.headers["cache-control"] == "no-store", r.headers
+        pagina = r.text
+        for trecho in (
+            "getUserMedia",
+            "RTCPeerConnection",
+            "stun:stun.l.google.com:19302",
+            "stun:stun1.l.google.com:19302",
+            "chamada_convite",
+            "chamada_aceita",
+            "chamada_oferta",
+            "chamada_resposta",
+            "chamada_ice",
+            "chamada_encerrada",
+            "45000",
+            "textContent",
+        ):
+            assert trecho in pagina, trecho
+        assert "innerHTML" not in pagina  # nome do contato só via textContent
+        print("OK GET /chamada (página WebRTC)")
+
+        # --- sinalização de chamada ------------------------------------------
+        r = cliente.post(
+            "/cadastro",
+            json={"usuario": "maria", "senha": "segredo3", "nome": "Maria"},
+        )
+        assert r.status_code == 200, r.text
+        maria = r.json()
+
+        with cliente.websocket_connect(f"/ws?token={lazaro['token']}") as ws_lazaro:
+            # segunda conexão da MESMA conta (PC + celular, por exemplo)
+            with cliente.websocket_connect(f"/ws?token={lazaro['token']}") as ws_lazaro2:
+                with cliente.websocket_connect(f"/ws?token={luana['token']}") as ws_luana:
+                    # luana conectou -> aviso de status nas duas conexões do lazaro
+                    for ws in (ws_lazaro, ws_lazaro2):
+                        aviso = ws.receive_json()
+                        assert aviso["tipo"] == "status" and aviso["usuario"] == "luana", aviso
+                        assert aviso["status"] == "online", aviso
+
+                    chamada_id = "chamada-teste-1"
+
+                    # convite lazaro -> luana (de injetado, dados relayados)
+                    ws_lazaro.send_json(
+                        {
+                            "tipo": "chamada_convite",
+                            "para": "luana",
+                            "chamada_id": chamada_id,
+                            "dados": {"nome": "Lázaro"},
+                        }
+                    )
+                    pacote = ws_luana.receive_json()
+                    assert pacote == {
+                        "tipo": "chamada_convite",
+                        "de": "lazaro",
+                        "para": "luana",
+                        "chamada_id": chamada_id,
+                        "dados": {"nome": "Lázaro"},
+                    }, pacote
+
+                    # aceita luana -> lazaro chega nas DUAS conexões dele
+                    ws_luana.send_json(
+                        {"tipo": "chamada_aceita", "para": "lazaro", "chamada_id": chamada_id}
+                    )
+                    for ws in (ws_lazaro, ws_lazaro2):
+                        pacote = ws.receive_json()
+                        assert pacote == {
+                            "tipo": "chamada_aceita",
+                            "de": "luana",
+                            "para": "lazaro",
+                            "chamada_id": chamada_id,
+                        }, pacote
+                    print("OK sinalização convite/aceita")
+
+                    # oferta -> resposta -> ICE dos dois lados (dados null incluso)
+                    ws_lazaro.send_json(
+                        {
+                            "tipo": "chamada_oferta",
+                            "para": "luana",
+                            "chamada_id": chamada_id,
+                            "dados": {"type": "offer", "sdp": "sdp-fake"},
+                        }
+                    )
+                    pacote = ws_luana.receive_json()
+                    assert pacote["tipo"] == "chamada_oferta" and pacote["de"] == "lazaro", pacote
+                    assert pacote["dados"] == {"type": "offer", "sdp": "sdp-fake"}, pacote
+
+                    ws_luana.send_json(
+                        {
+                            "tipo": "chamada_resposta",
+                            "para": "lazaro",
+                            "chamada_id": chamada_id,
+                            "dados": {"type": "answer", "sdp": "sdp-fake-2"},
+                        }
+                    )
+                    for ws in (ws_lazaro, ws_lazaro2):
+                        pacote = ws.receive_json()
+                        assert pacote["tipo"] == "chamada_resposta", pacote
+                        assert pacote["de"] == "luana", pacote
+                        assert pacote["dados"]["type"] == "answer", pacote
+
+                    ws_luana.send_json(
+                        {
+                            "tipo": "chamada_ice",
+                            "para": "lazaro",
+                            "chamada_id": chamada_id,
+                            "dados": {"candidate": "candidate:fake", "sdpMid": "0"},
+                        }
+                    )
+                    for ws in (ws_lazaro, ws_lazaro2):
+                        pacote = ws.receive_json()
+                        assert pacote["tipo"] == "chamada_ice" and pacote["de"] == "luana", pacote
+
+                    ws_lazaro.send_json(
+                        {
+                            "tipo": "chamada_ice",
+                            "para": "luana",
+                            "chamada_id": chamada_id,
+                            "dados": None,
+                        }
+                    )
+                    pacote = ws_luana.receive_json()
+                    assert pacote["tipo"] == "chamada_ice", pacote
+                    assert "dados" in pacote and pacote["dados"] is None, pacote
+                    print("OK sinalização oferta/resposta/ice")
+
+                    # mesma conta em 2 aparelhos: origem NÃO recebe o próprio pacote
+                    ws_lazaro.send_json(
+                        {
+                            "tipo": "chamada_convite",
+                            "para": "lazaro",
+                            "chamada_id": "chamada-propria",
+                        }
+                    )
+                    pacote = ws_lazaro2.receive_json()
+                    assert pacote["tipo"] == "chamada_convite", pacote
+                    assert pacote["de"] == "lazaro" and pacote["para"] == "lazaro", pacote
+                    assert pacote["chamada_id"] == "chamada-propria", pacote
+                    # se a origem recebesse cópia, ela estaria na fila antes deste ICE
+                    ws_lazaro2.send_json(
+                        {
+                            "tipo": "chamada_ice",
+                            "para": "lazaro",
+                            "chamada_id": "chamada-propria",
+                            "dados": {"candidate": "candidate:proprio"},
+                        }
+                    )
+                    pacote = ws_lazaro.receive_json()
+                    assert pacote["tipo"] == "chamada_ice", pacote
+                    assert pacote["dados"] == {"candidate": "candidate:proprio"}, pacote
+                    print("OK mesma conta em 2 aparelhos (origem excluída)")
+
+                    # destinatário offline -> chamada_indisponivel para o remetente
+                    ws_lazaro.send_json(
+                        {
+                            "tipo": "chamada_convite",
+                            "para": "maria",
+                            "chamada_id": "chamada-offline",
+                        }
+                    )
+                    pacote = ws_lazaro.receive_json()
+                    assert pacote == {
+                        "tipo": "chamada_indisponivel",
+                        "para": "maria",
+                        "chamada_id": "chamada-offline",
+                    }, pacote
+                    print("OK chamada_indisponivel (destinatário offline)")
+
+                    # recusada + encerrada (a encerrada ser o próximo pacote da
+                    # luana também prova que ela não recebeu os pacotes alheios)
+                    ws_luana.send_json(
+                        {"tipo": "chamada_recusada", "para": "lazaro", "chamada_id": chamada_id}
+                    )
+                    for ws in (ws_lazaro, ws_lazaro2):
+                        pacote = ws.receive_json()
+                        assert pacote["tipo"] == "chamada_recusada" and pacote["de"] == "luana", pacote
+
+                    ws_lazaro.send_json(
+                        {"tipo": "chamada_encerrada", "para": "luana", "chamada_id": chamada_id}
+                    )
+                    pacote = ws_luana.receive_json()
+                    assert pacote["tipo"] == "chamada_encerrada" and pacote["de"] == "lazaro", pacote
+                    print("OK sinalização recusada/encerrada")
+
+        # só a origem conectada (mesma conta, 1 aparelho) -> indisponível
+        with cliente.websocket_connect(f"/ws?token={maria['token']}") as ws_maria:
+            ws_maria.send_json(
+                {"tipo": "chamada_convite", "para": "maria", "chamada_id": "chamada-sozinha"}
+            )
+            pacote = ws_maria.receive_json()
+            assert pacote == {
+                "tipo": "chamada_indisponivel",
+                "para": "maria",
+                "chamada_id": "chamada-sozinha",
+            }, pacote
+        print("OK chamada_indisponivel (só a origem conectada)")
+
+        # sinalização não é gravada: histórico continua só as 2 mensagens
+        historico_depois = cliente.get("/mensagens/luana", headers=cab_lazaro).json()
+        assert historico_depois == historico, historico_depois
+        print("OK sinalização não gravada no banco")
+
         print("\nTODOS OS TESTES PASSARAM ✅")
 
 
