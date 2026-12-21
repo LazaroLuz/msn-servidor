@@ -41,6 +41,11 @@ Ao desconectar a ultima conexao, espera uma folga
 (MSN_FOLGA_OFFLINE_SEGUNDOS, padrao 60s) antes de marcar "offline":
 minimizar o app, trocar de rede ou reconectar nao pisca o status.
 Status "offline" enviado de proposito vale na hora.
+Presença é a conexão viva: status salvo "offline" com WebSocket
+aberto conta como online, e sem conexão (fora da folga) conta como
+offline, no /contatos e nos avisos. Ao (re)conectar, no ping e no
+pedido {tipo: "presenca"}, o servidor manda a presença atual de
+todos para aquela conexão, pra lista nunca ficar com status velho.
 """
 
 import asyncio
@@ -354,7 +359,25 @@ async def enviar_para(
     return entregues
 
 
-async def avisar_status(usuario: str) -> None:
+def status_efetivo(usuario: str, status_salvo: str) -> str:
+    """Presença de verdade: conexão viva manda, não o status salvo.
+
+    O status salvo podia ficar "offline" (outro aparelho da mesma
+    conta saiu, serviço antigo avisou offline, perfil salvou offline)
+    mesmo com o WebSocket aberto e trocando mensagem — aí um lado
+    via online e o outro offline. Com conexão aberta, offline salvo
+    vira online; sem conexão (e fora da folga de reconexão), qualquer
+    status salvo vira offline. Ausente/ocupado/invisível com conexão
+    continuam como a pessoa escolheu.
+    """
+    if conexoes.get(usuario):
+        return "online" if status_salvo == "offline" else status_salvo
+    if usuario in _tarefas_offline:
+        return status_salvo  # folga: reconectar não pisca offline
+    return "offline"
+
+
+async def avisar_status(usuario: str, forcado: str | None = None) -> None:
     """Avisa todos os outros conectados que o status/frase mudou."""
     with conectar() as db:
         linha = db.execute(
@@ -366,13 +389,41 @@ async def avisar_status(usuario: str) -> None:
         "tipo": "status",
         "usuario": usuario,
         "nome": linha["nome"],
-        "status": linha["status"],
+        "status": forcado or status_efetivo(usuario, linha["status"]),
         "frase": linha["frase"],
         "foto_base64": linha["foto_base64"],
     }
     for outro in list(conexoes):
         if outro != usuario:
             await enviar_para(outro, pacote)
+
+
+async def enviar_presenca_para(websocket: WebSocket, eu: str) -> None:
+    """Foto atual da presença de todos, só para quem (re)conectou.
+
+    Sem isto, quem entra depois só sabe o status dos outros pelo
+    /contatos daquele instante; se perdeu um aviso (app minimizado,
+    rede trocou), ficava com offline velho na tela. Pacote leve,
+    sem foto (cliente mantém a que já tem).
+    """
+    with conectar() as db:
+        linhas = db.execute(
+            "SELECT usuario, nome, status, frase FROM usuarios WHERE usuario != ?",
+            (eu,),
+        ).fetchall()
+    for linha in linhas:
+        try:
+            await websocket.send_json(
+                {
+                    "tipo": "status",
+                    "usuario": linha["usuario"],
+                    "nome": linha["nome"],
+                    "status": status_efetivo(linha["usuario"], linha["status"]),
+                    "frase": linha["frase"],
+                }
+            )
+        except Exception:
+            return
 
 
 def definir_status(usuario: str, status: str) -> None:
@@ -965,7 +1016,12 @@ def contatos(eu: str = Depends(exigir_usuario)):
             """,
             (eu,),
         ).fetchall()
-    return [dict(linha) for linha in linhas]
+    resultado = []
+    for linha in linhas:
+        item = dict(linha)
+        item["status"] = status_efetivo(item["usuario"], item["status"])
+        resultado.append(item)
+    return resultado
 
 
 @app.post("/perfil")
@@ -998,7 +1054,7 @@ async def perfil(dados: Perfil, eu: str = Depends(exigir_usuario)):
             """,
             (novo["nome"], novo["frase"], novo["status"], novo["foto_base64"], eu),
         )
-    await avisar_status(eu)
+    await avisar_status(eu, forcado="offline" if novo["status"] == "offline" else None)
     return {"usuario": eu, **novo}
 
 
@@ -1032,6 +1088,9 @@ async def websocket(websocket: WebSocket):
     if status_atual(usuario) == "offline":
         definir_status(usuario, "online")
     await avisar_status(usuario)
+    # Quem (re)conectou recebe a presença atual de todo mundo,
+    # sem depender de ter carregado /contatos no instante certo.
+    await enviar_presenca_para(websocket, usuario)
 
     try:
         while True:
@@ -1042,7 +1101,14 @@ async def websocket(websocket: WebSocket):
 
             if tipo == "ping":
                 # Heartbeat do servico de presenca (celular minimizado).
+                # Junto do pong vai a presenca atual: se algum aviso
+                # se perdeu, a lista se corrige sozinha em <=30s.
                 await websocket.send_json({"tipo": "pong"})
+                await enviar_presenca_para(websocket, usuario)
+
+            elif tipo == "presenca":
+                # Cliente voltou pra frente / reconectou: ressincroniza.
+                await enviar_presenca_para(websocket, usuario)
 
             elif tipo == "mensagem":
                 para = normalizar_usuario(str(pacote.get("para") or ""))
@@ -1069,7 +1135,11 @@ async def websocket(websocket: WebSocket):
                 status = pacote.get("status")
                 if status in STATUS_VALIDOS:
                     definir_status(usuario, status)
-                    await avisar_status(usuario)
+                    # Offline de proposito avisa offline mesmo com a
+                    # conexao ainda aberta (fecha logo em seguida).
+                    await avisar_status(
+                        usuario, forcado="offline" if status == "offline" else None
+                    )
 
             elif tipo in TIPOS_CHAMADA:
                 # Sinalização WebRTC: só relaya, sem gravar no banco.

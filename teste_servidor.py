@@ -85,7 +85,16 @@ def main() -> None:
 
         # --- WebSocket: mensagem, atenção e status ---------------------------
         with cliente.websocket_connect(f"/ws?token={lazaro['token']}") as ws_lazaro:
+            # ao conectar, lazaro recebe a foto da presenca: luana sem
+            # conexao conta offline, mesmo com "online" salvo no perfil
+            foto = ws_lazaro.receive_json()
+            assert foto["tipo"] == "status" and foto["usuario"] == "luana", foto
+            assert foto["status"] == "offline", foto
+            print("OK foto de presenca ao conectar (sem conexao = offline):", foto)
             with cliente.websocket_connect(f"/ws?token={luana['token']}") as ws_luana:
+                # luana recebe a foto dela: lazaro conectado = online
+                foto = ws_luana.receive_json()
+                assert foto["usuario"] == "lazaro" and foto["status"] == "online", foto
                 # luana conectou -> lazaro recebe aviso de status online dela
                 aviso = ws_lazaro.receive_json()
                 assert aviso == {
@@ -135,12 +144,41 @@ def main() -> None:
             # ping do servico de presenca -> pong
             ws_lazaro.send_json({"tipo": "ping"})
             assert ws_lazaro.receive_json() == {"tipo": "pong"}
-            print("OK ping/pong da presenca")
+            # junto do pong vem a foto da presenca (luana na folga: ocupado)
+            foto = ws_lazaro.receive_json()
+            assert foto["usuario"] == "luana" and foto["status"] == "ocupado", foto
+            print("OK ping/pong da presenca (+ foto atual)")
             import time as _time
             _time.sleep(1.4)
             contatos = cliente.get("/contatos", headers=cab_lazaro).json()
             assert contatos[0]["status"] == "offline", contatos
             print("OK offline depois da folga")
+            # o aviso de offline da folga tambem chegou pelo WebSocket
+            aviso = ws_lazaro.receive_json()
+            assert aviso["usuario"] == "luana" and aviso["status"] == "offline", aviso
+
+            # Reconectou: aviso online de novo pros dois lados, e
+            # status salvo "offline" com conexao viva nao engana
+            # ninguem (era o bug: um via online, outro offline).
+            with cliente.websocket_connect(f"/ws?token={luana['token']}") as ws_luana2:
+                aviso = ws_lazaro.receive_json()
+                assert aviso["usuario"] == "luana" and aviso["status"] == "online", aviso
+                foto = ws_luana2.receive_json()
+                assert foto["usuario"] == "lazaro" and foto["status"] == "online", foto
+                ws_luana2.send_json({"tipo": "status", "status": "offline"})
+                aviso = ws_lazaro.receive_json()
+                assert aviso["usuario"] == "luana" and aviso["status"] == "offline", aviso
+                contatos = cliente.get("/contatos", headers=cab_lazaro).json()
+                assert contatos[0]["status"] == "online", contatos
+                print("OK conectado manda na presenca (salvo offline nao engana)")
+                # pedido explicito de ressincronizar devolve a foto atual
+                ws_luana2.send_json({"tipo": "presenca"})
+                foto = ws_luana2.receive_json()
+                assert foto["usuario"] == "lazaro" and foto["status"] == "online", foto
+                ws_luana2.send_json({"tipo": "status", "status": "online"})
+                aviso = ws_lazaro.receive_json()
+                assert aviso["status"] == "online", aviso
+                print("OK ressincronizar presenca (tipo presenca)")
 
         # --- histórico --------------------------------------------------------
         r = cliente.get("/mensagens/luana", headers=cab_lazaro)
@@ -188,9 +226,18 @@ def main() -> None:
         maria = r.json()
 
         with cliente.websocket_connect(f"/ws?token={lazaro['token']}") as ws_lazaro:
+            # foto de presenca ao conectar (luana na folga, maria offline)
+            fotos = [ws_lazaro.receive_json() for _ in range(2)]
+            assert {f["usuario"] for f in fotos} == {"luana", "maria"}, fotos
             # segunda conexão da MESMA conta (PC + celular, por exemplo)
             with cliente.websocket_connect(f"/ws?token={lazaro['token']}") as ws_lazaro2:
+                fotos = [ws_lazaro2.receive_json() for _ in range(2)]
+                assert {f["usuario"] for f in fotos} == {"luana", "maria"}, fotos
                 with cliente.websocket_connect(f"/ws?token={luana['token']}") as ws_luana:
+                    # foto da luana: lazaro online, maria offline
+                    fotos = [ws_luana.receive_json() for _ in range(2)]
+                    por_usuario = {f["usuario"]: f["status"] for f in fotos}
+                    assert por_usuario == {"lazaro": "online", "maria": "offline"}, fotos
                     # luana conectou -> aviso de status nas duas conexões do lazaro
                     for ws in (ws_lazaro, ws_lazaro2):
                         aviso = ws.receive_json()
@@ -343,6 +390,9 @@ def main() -> None:
 
         # só a origem conectada (mesma conta, 1 aparelho) -> indisponível
         with cliente.websocket_connect(f"/ws?token={maria['token']}") as ws_maria:
+            # foto de presenca ao conectar (lazaro e luana, na folga)
+            fotos = [ws_maria.receive_json() for _ in range(2)]
+            assert {f["usuario"] for f in fotos} == {"lazaro", "luana"}, fotos
             ws_maria.send_json(
                 {"tipo": "chamada_convite", "para": "maria", "chamada_id": "chamada-sozinha"}
             )
